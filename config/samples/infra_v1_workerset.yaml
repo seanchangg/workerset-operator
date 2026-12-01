@@ -1,0 +1,9 @@
+apiVersion: infra.sean.dev/v1
+kind: WorkerSet
+metadata:
+  labels:
+    app.kubernetes.io/name: workerset-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: demo
+spec:
+  replicas: 3
