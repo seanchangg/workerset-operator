@@ -46,16 +46,7 @@ type WorkerSetReconciler struct {
 // +kubebuilder:rbac:groups=infra.sean.dev,resources=workersets/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete
-
-const vmFinalizer = "infra.sean.dev/vm-cleanup"
-const fakeCloudNS = "fake-cloud"
-
-func vmKey(ws *infrav1.WorkerSet) types.NamespacedName {
-	return types.NamespacedName{
-		Namespace: fakeCloudNS,
-		Name:      "vm-" + ws.Namespace + "-" + ws.Name,
-	}
-}
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -100,6 +91,23 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
+	newSvc, err := r.desiredService(ctx, &ws)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	var existingSvc corev1.Service
+	err = r.Get(ctx, types.NamespacedName{Namespace: newSvc.Namespace, Name: newSvc.Name}, &existingSvc)
+	if err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Create(ctx, newSvc); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	//pods logic
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(ws.Namespace)); err != nil {
 		return ctrl.Result{}, err
@@ -118,7 +126,7 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		pod, found := mine[name]
 		switch {
 		case !found: //if this pod is not found, we want to create it
-			newPod := desiredPod(&ws, name)                                             //a function we implement downstairs
+			newPod := desiredPod(&ws, name, int(i))                                     //a function we implement downstairs
 			if err := ctrl.SetControllerReference(&ws, &newPod, r.Scheme); err != nil { //tell our controller this pod now exists and is assigned to this workerset
 				return ctrl.Result{}, err
 			}
@@ -169,66 +177,6 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	return ctrl.Result{}, nil
 } //if you return a non-nil error, the controller will retry
-
-func desiredPod(ws *infrav1.WorkerSet, name string) corev1.Pod {
-	return corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: ws.Namespace,
-			Labels:    map[string]string{"workerset": ws.Name},
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name:    "worker",
-				Image:   ws.Spec.Image,
-				Command: []string{"sh", "-c", "echo worker up; sleep infinity"},
-			}},
-		},
-	}
-}
-
-func (r *WorkerSetReconciler) deleteVM(ctx context.Context, ws *infrav1.WorkerSet) error {
-	key := vmKey(ws)
-	cm := corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      key.Name,
-			Namespace: key.Namespace,
-		},
-	}
-	logf.FromContext(ctx).Info("Deleting fake VM", "vm", key.Name)
-	return client.IgnoreNotFound(r.Delete(ctx, &cm)) //in real life we would have to actually close the VM but here we just remove it from the map cuz it's fake
-}
-
-// in this implementation each workerset gets 1 vm for learning purposes, so this function is a simple way to check if
-// the VM exists and create it if not
-func (r *WorkerSetReconciler) ensureVM(ctx context.Context, ws *infrav1.WorkerSet) error {
-	key := vmKey(ws)
-	var cm corev1.ConfigMap
-	err := r.Get(ctx, key, &cm)
-	if err == nil { //already exists
-		return nil
-	}
-	if !apierrors.IsNotFound(err) { //random error
-		return err
-	}
-	cm = corev1.ConfigMap{ //a config map is basically just a wrapper class around some key:value struct that we define
-		//in this case we have a metadata field and a data field, each of which are maps themselves
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      key.Name,
-			Namespace: key.Namespace,
-			Labels: map[string]string{
-				"owner-namespace": ws.Namespace,
-				"owner-name":      ws.Name,
-			},
-		},
-		Data: map[string]string{"gpus": "8", "status": "running"},
-	}
-	logf.FromContext(ctx).Info("creating fake VM", "vm", key.Name)
-	if err := r.Create(ctx, &cm); err != nil && !apierrors.IsAlreadyExists(err) { //create config map and register it in etcd through r(api server)
-		return err
-	}
-	return nil
-}
 
 // SetupWithManager wires up the watches: For = the object we reconcile,
 // Owns = child objects whose changes requeue their owner.

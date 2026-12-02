@@ -7,3 +7,15 @@ metadata:
   name: demo
 spec:
   replicas: 3
+  
+---
+
+apiVersion: infra.sean.dev/v1
+kind: WorkerSet
+metadata:
+  labels:
+    app.kubernetes.io/name: job-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: job
+spec:
+  replicas: 4
