@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -98,11 +99,10 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	var existingSvc corev1.Service
 	err = r.Get(ctx, types.NamespacedName{Namespace: newSvc.Namespace, Name: newSvc.Name}, &existingSvc)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err != nil && apierrors.IsNotFound(err) {
 		if err := r.Create(ctx, newSvc); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
 	} else if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -120,10 +120,58 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		}
 	}
 
-	var ready int32
+	// gang logic: the ranks form one process group, so they live and die together.
+	// The Ready condition from the last reconcile is our memory of "the group formed".
+	readyCond := meta.FindStatusCondition(ws.Status.Conditions, conditionReady)
+	wasReady := readyCond != nil && readyCond.Status == metav1.ConditionTrue
+	restarting := readyCond != nil && readyCond.Reason == reasonRestarting
+
+	var ready, present, terminating, broken int32
+	for name, pod := range mine {
+		idx, err := strconv.Atoi(strings.TrimPrefix(name, ws.Name+"-worker-"))
+		switch {
+		case !pod.DeletionTimestamp.IsZero():
+			terminating++
+		case err != nil || int32(idx) >= ws.Spec.Replicas:
+			broken++ //extra pod after a scale down
+		case pod.Labels[worldSizeLabel] != strconv.Itoa(int(ws.Spec.Replicas)):
+			broken++ //this rank started with an old WORLD_SIZE
+		case pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded:
+			broken++ //the process of this rank exited
+		default:
+			present++
+			if pod.Status.Phase == corev1.PodRunning {
+				ready++
+			}
+		}
+	}
+	if wasReady && (present < ws.Spec.Replicas || terminating > 0) {
+		broken++ //a rank that was part of the group is gone
+	}
+
+	if broken > 0 {
+		for _, pod := range mine {
+			if !pod.DeletionTimestamp.IsZero() {
+				continue
+			}
+			log.Info("Deleting Pod for gang restart", "pod", pod.Name)
+			if err := r.Delete(ctx, pod); client.IgnoreNotFound(err) != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if !restarting { //count one restart, also if we run this branch again before the cache catches up
+			ws.Status.Restarts++
+		}
+		return ctrl.Result{}, r.updateStatus(ctx, &ws, 0, metav1.ConditionFalse, reasonRestarting, "A rank was lost, all ranks restart together")
+	}
+
+	if terminating > 0 { //old ranks must be gone before the new group forms, the pod delete events call us again
+		return ctrl.Result{}, r.updateStatus(ctx, &ws, 0, metav1.ConditionFalse, reasonRestarting, "Waiting for old ranks to terminate")
+	}
+
 	for i := int32(0); i < ws.Spec.Replicas; i++ {
 		name := fmt.Sprintf("%s-worker-%d", ws.Name, i)
-		pod, found := mine[name]
+		_, found := mine[name]
 		switch {
 		case !found: //if this pod is not found, we want to create it
 			newPod := desiredPod(&ws, name, int(i))                                     //a function we implement downstairs
@@ -146,7 +194,7 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			case metav1.IsControlledBy(&existing, &ws):
 
 			case metav1.GetControllerOf(&existing) != nil:
-				log.Info("pod owned by another controller", "pod", pod.Name)
+				log.Info("pod owned by another controller", "pod", name)
 			default:
 				if err := ctrl.SetControllerReference(&ws, &existing, r.Scheme); err != nil { //tell our controller this pod now exists and is assigned to this workerset
 					return ctrl.Result{}, err
@@ -156,27 +204,35 @@ func (r *WorkerSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 					return ctrl.Result{}, err
 				}
 			}
-		case pod.Status.Phase == corev1.PodRunning:
-			ready++
 		}
 	}
 
-	for name, pod := range mine {
-		idx, err := strconv.Atoi(strings.TrimPrefix(name, ws.Name+"-worker-"))
-		if err != nil || int32(idx) >= ws.Spec.Replicas {
-			log.Info("deleting extra pod", "pod", pod.Name)
-			if err := r.Delete(ctx, pod); client.IgnoreNotFound(err) != nil {
-				return ctrl.Result{}, err
-			}
-		}
+	//all done reconciling
+	if ready == ws.Spec.Replicas {
+		return ctrl.Result{}, r.updateStatus(ctx, &ws, ready, metav1.ConditionTrue, reasonAllRanksRunning, "All ranks run")
 	}
-
-	ws.Status.ReadyReplicas = ready                     //all done reconciling
-	if err := r.Status().Update(ctx, &ws); err != nil { //make an http request to the Kube api server to update etcd, if fail try again
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.updateStatus(ctx, &ws, ready, metav1.ConditionFalse, reasonStarting, "Waiting for all ranks to run")
 } //if you return a non-nil error, the controller will retry
+
+const (
+	conditionReady        = "Ready"
+	reasonStarting        = "Starting"
+	reasonAllRanksRunning = "AllRanksRunning"
+	reasonRestarting      = "Restarting"
+)
+
+// updateStatus writes readyReplicas and the Ready condition to the status subresource
+func (r *WorkerSetReconciler) updateStatus(ctx context.Context, ws *infrav1.WorkerSet, ready int32, status metav1.ConditionStatus, reason, message string) error {
+	ws.Status.ReadyReplicas = ready
+	meta.SetStatusCondition(&ws.Status.Conditions, metav1.Condition{
+		Type:               conditionReady,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: ws.Generation,
+	})
+	return r.Status().Update(ctx, ws) //make an http request to the Kube api server to update etcd, if fail try again
+}
 
 // SetupWithManager wires up the watches: For = the object we reconcile,
 // Owns = child objects whose changes requeue their owner.
@@ -184,6 +240,7 @@ func (r *WorkerSetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&infrav1.WorkerSet{}).
 		Owns(&corev1.Pod{}).
+		Owns(&corev1.Service{}).
 		Named("workerset").
 		Complete(r)
 }

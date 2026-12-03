@@ -38,10 +38,22 @@ type WorkerSetSpec struct {
 type WorkerSetStatus struct {
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+
+	// restarts counts how many times the controller restarted all ranks together
+	// +optional
+	Restarts int32 `json:"restarts,omitempty"`
+
+	// conditions holds the "Ready" condition: True when all ranks run
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:printcolumn:name="Desired",type=integer,JSONPath=`.spec.replicas`
 // +kubebuilder:printcolumn:name="Ready",type=integer,JSONPath=`.status.readyReplicas`
+// +kubebuilder:printcolumn:name="Restarts",type=integer,JSONPath=`.status.restarts`
+// +kubebuilder:printcolumn:name="State",type=string,JSONPath=`.status.conditions[?(@.type=='Ready')].reason`
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 

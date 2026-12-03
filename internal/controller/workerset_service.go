@@ -7,7 +7,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -22,7 +21,7 @@ func svcKey(ws *infrav1.WorkerSet) types.NamespacedName {
 func (r *WorkerSetReconciler) desiredService(ctx context.Context, ws *infrav1.WorkerSet) (*corev1.Service, error) {
 	key := svcKey(ws)
 	labels := map[string]string{
-		"app": ws.Name,
+		"workerset": ws.Name,
 	}
 	svc := corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -36,10 +35,9 @@ func (r *WorkerSetReconciler) desiredService(ctx context.Context, ws *infrav1.Wo
 			Type:      corev1.ServiceTypeClusterIP,
 			Ports: []corev1.ServicePort{
 				{
-					Name:       "http",
-					Protocol:   corev1.ProtocolTCP,
-					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					Name:     "store",
+					Protocol: corev1.ProtocolTCP,
+					Port:     8080,
 				},
 			},
 		},
